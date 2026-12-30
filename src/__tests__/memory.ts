@@ -288,7 +288,7 @@ describe("Neo4j Agent Memory tools", () => {
   });
 
   test("warns but still registers tools if the connection cannot be initialized", async () => {
-    const warning = jest.spyOn(console, "warn").mockImplementation(() => { });
+    const warning = jest.spyOn(console, "warn").mockImplementation(() => {});
     mockMemoryClient.connect.mockRejectedValueOnce(new Error("unavailable"));
 
     const { tools } = await configureMemory();
@@ -301,7 +301,7 @@ describe("Neo4j Agent Memory tools", () => {
 
   test("reports a clear error if Agent Memory cannot be dynamically imported", async () => {
     const importError = new Error("Cannot find module");
-    const error = jest.spyOn(console, "error").mockImplementation(() => { });
+    const error = jest.spyOn(console, "error").mockImplementation(() => {});
     jest.resetModules();
     jest.unstable_mockModule("@neo4j-labs/agent-memory", () => {
       throw importError;
@@ -326,7 +326,7 @@ describe("Neo4j Agent Memory tools", () => {
       ),
     ).rejects.toThrow(
       "You must install '@neo4j-labs/agent-memory' to use the agent memory tools. \n" +
-      "Internal Error Detail: Cannot find module",
+        "Internal Error Detail: Cannot find module",
     );
     expect(error).toHaveBeenCalledWith("DYNAMIC IMPORT ERROR:", importError);
     expect(mockMemoryClientConstructor).not.toHaveBeenCalled();
@@ -344,7 +344,7 @@ describe("Neo4j Agent Memory tools", () => {
           metadata,
         },
         { context: authorizedContext },
-      )
+      ),
     ).resolves.toEqual({
       id: "message-1",
       role: "user",
@@ -378,15 +378,10 @@ describe("Neo4j Agent Memory tools", () => {
   test("does not expose unrestricted session listing", async () => {
     const { tools } = await configureMemory();
 
-    expect(
-      tools.has("neo4j/test-index/listMemorySessions"),
-    ).toBe(false);
+    expect(tools.has("neo4j/test-index/listMemorySessions")).toBe(false);
 
-    expect(
-      mockMemoryClient.shortTerm.listSessions,
-    ).not.toHaveBeenCalled();
+    expect(mockMemoryClient.shortTerm.listSessions).not.toHaveBeenCalled();
   });
-
 
   test("clears a session and returns the confirmation", async () => {
     const { tools } = await configureMemory();
@@ -582,7 +577,7 @@ describe("Neo4j Agent Memory tools", () => {
       getTool(tools, "startReasoningTrace").handler(
         { task: "Find a route" },
         { context: authorizedContext },
-      )
+      ),
     ).resolves.toEqual({
       message: "Trace started. Use traceId for subsequent steps.",
       traceId: "trace-1",
@@ -603,10 +598,9 @@ describe("Neo4j Agent Memory tools", () => {
     };
 
     await expect(
-      getTool(tools, "addReasoningStep").handler(
-        input,
-        { context: authorizedContext },
-      )
+      getTool(tools, "addReasoningStep").handler(input, {
+        context: authorizedContext,
+      }),
     ).resolves.toEqual({ message: "Step recorded.", stepId: "step-1" });
     expect(mockMemoryClient.reasoning.addStep).toHaveBeenCalledWith("trace-1", {
       thought: "Check the map",
@@ -631,7 +625,6 @@ describe("Neo4j Agent Memory tools", () => {
         },
         { context: authorizedContext },
       ),
-
     ).resolves.toEqual({
       message: "Tool call recorded.",
       toolCallId: "tool-call-1",
@@ -716,113 +709,99 @@ describe("Neo4j Agent Memory tools", () => {
 
   ////////////////////
   test("rejects memory access without authorized context", async () => {
-  const { tools } = await configureMemory();
+    const { tools } = await configureMemory();
 
-  await expect(
-    getTool(tools, "getMemoryConversation").handler(
-      {},
-      { context: undefined },
-    ),
-  ).rejects.toThrow();
+    await expect(
+      getTool(tools, "getMemoryConversation").handler(
+        {},
+        { context: undefined },
+      ),
+    ).rejects.toThrow();
 
-  expect(
-    mockMemoryClient.shortTerm.getConversation,
-  ).not.toHaveBeenCalled();
-});
+    expect(mockMemoryClient.shortTerm.getConversation).not.toHaveBeenCalled();
+  });
 
-test("resolves the session from the current user context", async () => {
-  const { tools } = await configureMemory();
+  test("resolves the session from the current user context", async () => {
+    const { tools } = await configureMemory();
 
-  await getTool(tools, "getMemoryConversation").handler(
-    { limit: 10 },
-    { context: otherUserContext },
-  );
-
-  expect(
-    mockMemoryClient.shortTerm.getConversation,
-  ).toHaveBeenCalledWith("session-2", { limit: 10 });
-});
-
-test("rejects session deletion without approval", async () => {
-  const { tools } = await configureMemory();
-
-  await expect(
-    getTool(tools, "clearMemorySession").handler(
-      {},
+    await getTool(tools, "getMemoryConversation").handler(
+      { limit: 10 },
       { context: otherUserContext },
-    ),
-  ).rejects.toThrow();
+    );
 
-  expect(
-    mockMemoryClient.shortTerm.clearSession,
-  ).not.toHaveBeenCalled();
-});
+    expect(mockMemoryClient.shortTerm.getConversation).toHaveBeenCalledWith(
+      "session-2",
+      { limit: 10 },
+    );
+  });
 
-test("rejects adding a step to another user's trace", async () => {
-  const { tools } = await configureMemory();
+  test("rejects session deletion without approval", async () => {
+    const { tools } = await configureMemory();
 
-  await expect(
-    getTool(tools, "addReasoningStep").handler(
-      {
-        traceId: "trace-1",
-        thought: "Test",
-        action: "search",
-      },
-      { context: otherUserContext },
-    ),
-  ).rejects.toThrow();
+    await expect(
+      getTool(tools, "clearMemorySession").handler(
+        {},
+        { context: otherUserContext },
+      ),
+    ).rejects.toThrow();
 
-  expect(
-    mockMemoryClient.reasoning.addStep,
-  ).not.toHaveBeenCalled();
-});
+    expect(mockMemoryClient.shortTerm.clearSession).not.toHaveBeenCalled();
+  });
 
-test("rejects recording a tool call on another user's step", async () => {
-  const { tools } = await configureMemory();
+  test("rejects adding a step to another user's trace", async () => {
+    const { tools } = await configureMemory();
 
-  await expect(
-    getTool(tools, "recordMemoryToolCall").handler(
-      {
-        traceId: "trace-1",
-        stepId: "step-1",
-        toolName: "search",
-        arguments: {},
-      },
-      { context: otherUserContext },
-    ),
-  ).rejects.toThrow();
+    await expect(
+      getTool(tools, "addReasoningStep").handler(
+        {
+          traceId: "trace-1",
+          thought: "Test",
+          action: "search",
+        },
+        { context: otherUserContext },
+      ),
+    ).rejects.toThrow();
 
-  expect(
-    mockMemoryClient.reasoning.recordToolCall,
-  ).not.toHaveBeenCalled();
-});
+    expect(mockMemoryClient.reasoning.addStep).not.toHaveBeenCalled();
+  });
 
-test("rejects completing another user's trace", async () => {
-  const { tools } = await configureMemory();
+  test("rejects recording a tool call on another user's step", async () => {
+    const { tools } = await configureMemory();
 
-  await expect(
-    getTool(tools, "completeReasoningTrace").handler(
-      {
-        traceId: "trace-1",
-        outcome: "Completed",
-        success: true,
-      },
-      { context: otherUserContext },
-    ),
-  ).rejects.toThrow();
+    await expect(
+      getTool(tools, "recordMemoryToolCall").handler(
+        {
+          traceId: "trace-1",
+          stepId: "step-1",
+          toolName: "search",
+          arguments: {},
+        },
+        { context: otherUserContext },
+      ),
+    ).rejects.toThrow();
 
-  expect(
-    mockMemoryClient.reasoning.completeTrace,
-  ).not.toHaveBeenCalled();
-});
+    expect(mockMemoryClient.reasoning.recordToolCall).not.toHaveBeenCalled();
+  });
 
+  test("rejects completing another user's trace", async () => {
+    const { tools } = await configureMemory();
+
+    await expect(
+      getTool(tools, "completeReasoningTrace").handler(
+        {
+          traceId: "trace-1",
+          outcome: "Completed",
+          success: true,
+        },
+        { context: otherUserContext },
+      ),
+    ).rejects.toThrow();
+
+    expect(mockMemoryClient.reasoning.completeTrace).not.toHaveBeenCalled();
+  });
 
   test.each([
-    [
-      "addMemoryMessage",
-      "addMessage",
-      { role: "user", content: "Hello" },
-    ],
+    ["addMemoryMessage", "addMessage", { role: "user", content: "Hello" }],
     ["getMemoryConversation", "getConversation", {}],
     ["clearMemorySession", "clearSession", {}],
     // ["getMemoryConversation", "getConversation", { sessionId: "session-1" }],
@@ -850,11 +829,7 @@ test("rejects completing another user's trace", async () => {
       "mergeDuplicateEntities",
       { sourceId: uuid, targetId: uuid },
     ],
-    [
-      "startReasoningTrace",
-      "startTrace",
-      { task: "Find a route" },
-    ],
+    ["startReasoningTrace", "startTrace", { task: "Find a route" }],
 
     [
       "addReasoningStep",
@@ -879,33 +854,30 @@ test("rejects completing another user's trace", async () => {
   ])("%s propagates SDK failures", async (toolName, methodName, input) => {
     const failedMethod =
       toolName === "addMemoryMessage" ||
-        toolName === "getMemoryConversation" ||
-        // toolName === "listMemorySessions" ||
-        toolName === "clearMemorySession"
+      toolName === "getMemoryConversation" ||
+      // toolName === "listMemorySessions" ||
+      toolName === "clearMemorySession"
         ? mockMemoryClient.shortTerm[
-        methodName as keyof typeof mockMemoryClient.shortTerm
-        ]
-        : toolName === "addMemoryEntity" ||
-          toolName === "addMemoryFact" ||
-          toolName === "addMemoryPreference" ||
-          toolName === "searchMemoryEntities" ||
-          toolName === "getRelatedMemoryEntities" ||
-          toolName === "mergeDuplicateMemoryEntities"
-          ? mockMemoryClient.longTerm[
-          methodName as keyof typeof mockMemoryClient.longTerm
+            methodName as keyof typeof mockMemoryClient.shortTerm
           ]
+        : toolName === "addMemoryEntity" ||
+            toolName === "addMemoryFact" ||
+            toolName === "addMemoryPreference" ||
+            toolName === "searchMemoryEntities" ||
+            toolName === "getRelatedMemoryEntities" ||
+            toolName === "mergeDuplicateMemoryEntities"
+          ? mockMemoryClient.longTerm[
+              methodName as keyof typeof mockMemoryClient.longTerm
+            ]
           : mockMemoryClient.reasoning[
-          methodName as keyof typeof mockMemoryClient.reasoning
-          ];
+              methodName as keyof typeof mockMemoryClient.reasoning
+            ];
     const sdkError = new Error(`${methodName} failed`);
     failedMethod.mockRejectedValueOnce(sdkError);
     const { tools } = await configureMemory();
 
     await expect(
-      getTool(tools, toolName).handler(
-        input,
-        { context: authorizedContext },
-      ),
+      getTool(tools, toolName).handler(input, { context: authorizedContext }),
     ).rejects.toBe(sdkError);
   });
 });
