@@ -24,6 +24,26 @@ export async function configureNeo4jAgentMemoryTools<
   const { indexId } = params;
   const agentMemoryConfig = params.agentMemory ?? {};
 
+  const sessionIdFor = async (context: unknown): Promise<string> => {
+    if (context === undefined || context === null) {
+      throw new Error("Unauthorized memory session.");
+    }
+
+    if (!agentMemoryConfig.resolveSessionId) {
+      throw new Error(
+        "agentMemory.resolveSessionId is required for session-scoped memory tools.",
+      );
+    }
+
+    const sessionId = await agentMemoryConfig.resolveSessionId(context);
+
+    if (typeof sessionId !== "string" || !sessionId.trim()) {
+      throw new Error("Unauthorized memory session.");
+    }
+
+    return sessionId;
+  };
+
   const memoryEndpoint =
     agentMemoryConfig.endpoint ?? process.env.MEMORY_ENDPOINT;
 
@@ -72,6 +92,47 @@ export async function configureNeo4jAgentMemoryTools<
         : {}),
   });
 
+  const authorizeTrace = async (
+    traceId: string,
+    context: unknown,
+  ): Promise<void> => {
+    const sessionId = await sessionIdFor(context);
+
+    const trace = await memoryClient.reasoning.getTraceWithSteps(traceId);
+
+    if (!trace || trace.id !== traceId || trace.sessionId !== sessionId) {
+      throw new Error("Unauthorized reasoning trace.");
+    }
+  };
+
+  const authorizeStep = async (
+    stepId: string,
+    traceId: string,
+    context: unknown,
+  ): Promise<void> => {
+    const sessionId = await sessionIdFor(context);
+
+    const trace = await memoryClient.reasoning.getTraceWithSteps(traceId);
+
+    if (
+      !trace ||
+      trace.id !== traceId ||
+      trace.sessionId !== sessionId ||
+      !Array.isArray(trace.steps)
+    ) {
+      throw new Error("Unauthorized reasoning step.");
+    }
+
+    const step = trace.steps.find(
+      (item: { id: string; traceId: string }) =>
+        item.id === stepId && item.traceId === traceId,
+    );
+
+    if (!step) {
+      throw new Error("Unauthorized reasoning step.");
+    }
+  };
+
   /**
    * Helper to resolve a name or ID to a valid UUID.
    * If the input is not a UUID, it attempts to find an entity with that name.
@@ -108,21 +169,24 @@ export async function configureNeo4jAgentMemoryTools<
     {
       name: `neo4j/${indexId}/addMemoryMessage`,
       description: "Save a message to the current conversation session.",
-      inputSchema: z.object({
-        sessionId: z.string().describe("The ID of the chat session"),
-        role: z
-          .enum(["user", "assistant", "system"])
-          .describe("The role of the message sender"),
-        content: z.string().describe("The text content of the message"),
-        metadata: z
-          .record(z.any())
-          .optional()
-          .describe("Optional metadata to attach to the message"),
-      }),
+      inputSchema: z
+        .object({
+          role: z
+            .enum(["user", "assistant", "system"])
+            .describe("The role of the message sender"),
+          content: z.string().describe("The text content of the message"),
+          metadata: z
+            .record(z.any())
+            .optional()
+            .describe("Optional metadata to attach to the message"),
+        })
+        .strict(),
     },
-    async (input) => {
+    async (input, { context }) => {
+      const sessionId = await sessionIdFor(context);
+
       const msg = await memoryClient.shortTerm.addMessage(
-        input.sessionId,
+        sessionId,
         input.role as any,
         input.content,
         { metadata: input.metadata },
@@ -139,55 +203,49 @@ export async function configureNeo4jAgentMemoryTools<
   ai.defineTool(
     {
       name: `neo4j/${indexId}/getMemoryConversation`,
-      description: "Retrieve the full history of a conversation session.",
-      inputSchema: z.object({
-        sessionId: z.string().describe("The ID of the chat session"),
-        limit: z
-          .number()
-          .optional()
-          .describe("Maximum number of messages to retrieve"),
-      }),
+      description: "Retrieve the history of the current conversation session.",
+      inputSchema: z
+        .object({
+          limit: z
+            .number()
+            .optional()
+            .describe("Maximum number of messages to retrieve"),
+        })
+        .strict(),
     },
-    async (input) => {
-      const conv = await memoryClient.shortTerm.getConversation(
-        input.sessionId,
-        {
-          limit: input.limit,
-        },
-      );
+    async (input, { context }) => {
+      const sessionId = await sessionIdFor(context);
+
+      const conv = await memoryClient.shortTerm.getConversation(sessionId, {
+        limit: input.limit,
+      });
+
       return conv;
     },
   );
 
   ai.defineTool(
     {
-      name: `neo4j/${indexId}/listMemorySessions`,
-      description: "List all active memory sessions.",
-      inputSchema: z.object({
-        limit: z
-          .number()
-          .optional()
-          .describe("Maximum number of sessions to list"),
-      }),
-    },
-    async (input) => {
-      return await memoryClient.shortTerm.listSessions({
-        limit: input.limit,
-      });
-    },
-  );
-
-  ai.defineTool(
-    {
       name: `neo4j/${indexId}/clearMemorySession`,
-      description: "Delete all messages associated with a session.",
-      inputSchema: z.object({
-        sessionId: z.string().describe("The ID of the chat session to clear"),
-      }),
+      description: "Delete messages from the authorized conversation session.",
+      inputSchema: z.object({}).strict(),
     },
-    async (input) => {
-      await memoryClient.shortTerm.clearSession(input.sessionId);
-      return `Session ${input.sessionId} cleared.`;
+    async (_input, { context }) => {
+      const sessionId = await sessionIdFor(context);
+
+      if (
+        !agentMemoryConfig.authorizeSessionDeletion ||
+        (await agentMemoryConfig.authorizeSessionDeletion(
+          context,
+          sessionId,
+        )) !== true
+      ) {
+        throw new Error("Unauthorized memory session deletion.");
+      }
+
+      await memoryClient.shortTerm.clearSession(sessionId);
+
+      return `Session ${sessionId} cleared.`;
     },
   );
 
@@ -399,21 +457,25 @@ export async function configureNeo4jAgentMemoryTools<
     {
       name: `neo4j/${indexId}/startReasoningTrace`,
       description:
-        "Start a reasoning trace for a complex task to document your multi-step logic.",
-      inputSchema: z.object({
-        sessionId: z.string().describe("The ID of the current chat session"),
-        task: z
-          .string()
-          .describe("The task or question you are trying to resolve"),
-      }),
+        "Start a reasoning trace for a complex task in the current session.",
+      inputSchema: z
+        .object({
+          task: z
+            .string()
+            .describe("The task or question you are trying to resolve"),
+        })
+        .strict(),
     },
-    async (input) => {
+    async (input, { context }) => {
+      const sessionId = await sessionIdFor(context);
+
       const trace = await memoryClient.reasoning.startTrace(
-        input.sessionId,
+        sessionId,
         input.task,
       );
+
       return {
-        message: `Trace started. Use traceId for subsequent steps.`,
+        message: "Trace started. Use traceId for subsequent steps.",
         traceId: trace.id,
       };
     },
@@ -423,19 +485,22 @@ export async function configureNeo4jAgentMemoryTools<
     {
       name: `neo4j/${indexId}/addReasoningStep`,
       description: "Add a logical step to an existing reasoning trace.",
-      inputSchema: z.object({
-        traceId: z.string().describe("The trace ID from startReasoningTrace"),
-        thought: z
-          .string()
-          .describe("Your internal logical reasoning for this step"),
-        action: z.string().describe("The action you are taking"),
-        observation: z
-          .string()
-          .optional()
-          .describe("Optional observation or result from the action"),
-      }),
+      inputSchema: z
+        .object({
+          traceId: z.string().describe("The trace ID from startReasoningTrace"),
+          thought: z
+            .string()
+            .describe("Your internal logical reasoning for this step"),
+          action: z.string().describe("The action you are taking"),
+          observation: z
+            .string()
+            .optional()
+            .describe("Optional observation or result from the action"),
+        })
+        .strict(),
     },
-    async (input) => {
+    async (input, { context }) => {
+      await authorizeTrace(input.traceId, context);
       const step = await memoryClient.reasoning.addStep(input.traceId, {
         thought: input.thought,
         action: input.action,
@@ -452,24 +517,32 @@ export async function configureNeo4jAgentMemoryTools<
     {
       name: `neo4j/${indexId}/recordMemoryToolCall`,
       description: "Log an external tool call within a reasoning step.",
-      inputSchema: z.object({
-        stepId: z.string().describe("The ID of the reasoning step"),
-        toolName: z.string().describe("The name of the tool called"),
-        arguments: z
-          .record(z.any())
-          .describe("The arguments passed to the tool"),
-        result: z.any().optional().describe("The result returned by the tool"),
-        status: z
-          .enum(["success", "error"])
-          .optional()
-          .describe("The outcome status"),
-        error: z
-          .string()
-          .optional()
-          .describe("The error message if status is 'error'"),
-      }),
+      inputSchema: z
+        .object({
+          traceId: z.string().describe("The ID of the reasoning trace"),
+          stepId: z.string().describe("The ID of the reasoning step"),
+          toolName: z.string().describe("The name of the tool called"),
+          arguments: z
+            .record(z.any())
+            .describe("The arguments passed to the tool"),
+          result: z
+            .any()
+            .optional()
+            .describe("The result returned by the tool"),
+          status: z
+            .enum(["success", "error"])
+            .optional()
+            .describe("The outcome status"),
+          error: z
+            .string()
+            .optional()
+            .describe("The error message if status is 'error'"),
+        })
+        .strict(),
     },
-    async (input) => {
+    async (input, { context }) => {
+      await authorizeStep(input.stepId, input.traceId, context);
+
       const tc = await memoryClient.reasoning.recordToolCall(
         input.stepId,
         input.toolName,
@@ -491,15 +564,19 @@ export async function configureNeo4jAgentMemoryTools<
     {
       name: `neo4j/${indexId}/completeReasoningTrace`,
       description: "Complete a reasoning trace with a final outcome.",
-      inputSchema: z.object({
-        traceId: z.string().describe("The ID of the trace to complete"),
-        outcome: z.string().describe("A summary of the final result"),
-        success: z
-          .boolean()
-          .describe("Whether the task was successfully resolved"),
-      }),
+      inputSchema: z
+        .object({
+          traceId: z.string().describe("The ID of the trace to complete"),
+          outcome: z.string().describe("A summary of the final result"),
+          success: z
+            .boolean()
+            .describe("Whether the task was successfully resolved"),
+        })
+        .strict(),
     },
-    async (input) => {
+    async (input, { context }) => {
+      await authorizeTrace(input.traceId, context);
+
       await memoryClient.reasoning.completeTrace(input.traceId, {
         outcome: input.outcome,
         success: input.success,

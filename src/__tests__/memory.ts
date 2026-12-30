@@ -7,9 +7,37 @@ import {
   afterEach,
 } from "@jest/globals";
 import { Genkit } from "genkit";
-import { Neo4jParams } from "..";
+import { AgentMemoryConfig, Neo4jParams } from "..";
 
-type ToolHandler = (input: Record<string, unknown>) => Promise<unknown>;
+type ToolHandler = (
+  input: Record<string, unknown>,
+  options?: { context?: unknown },
+) => Promise<unknown>;
+
+const authorizedContext = {
+  userId: "user-1",
+  sessionId: "session-1",
+  deletionApproved: true,
+};
+
+const otherUserContext = {
+  userId: "user-2",
+  sessionId: "session-2",
+  deletionApproved: false,
+};
+
+const resolveSessionId = (context: unknown): string | undefined => {
+  if (context === authorizedContext) {
+    return "session-1";
+  }
+
+  if (context === otherUserContext) {
+    return "session-2";
+  }
+
+  return undefined;
+};
+
 type AsyncMock = (...args: unknown[]) => Promise<unknown>;
 
 const asyncMock = (value: unknown) =>
@@ -24,7 +52,7 @@ async function loadMemoryModule() {
 const toolNames = [
   "addMemoryMessage",
   "getMemoryConversation",
-  "listMemorySessions",
+  // "listMemorySessions",
   "clearMemorySession",
   "addMemoryEntity",
   "addMemoryFact",
@@ -69,6 +97,18 @@ function createMockMemoryClient() {
     },
     reasoning: {
       startTrace: asyncMock({ id: "trace-1" }),
+
+      getTraceWithSteps: asyncMock({
+        id: "trace-1",
+        sessionId: "session-1",
+        steps: [
+          {
+            id: "step-1",
+            traceId: "trace-1",
+          },
+        ],
+      }),
+
       addStep: asyncMock({ id: "step-1" }),
       recordToolCall: asyncMock({ id: "tool-call-1" }),
       completeTrace: asyncMock(undefined),
@@ -87,14 +127,15 @@ interface RegisteredTool {
 }
 
 async function configureMemory(
-  agentMemory: {
-    endpoint?: string;
-    apiKey?: string;
-    workspaceId?: string;
-  } = {
+  agentMemory: AgentMemoryConfig = {
     endpoint: "https://memory.test/v1",
     apiKey: "memory-api-key",
     workspaceId: "memory-workspace",
+    resolveSessionId,
+    authorizeSessionDeletion: (context, sessionId) =>
+      context === authorizedContext &&
+      sessionId === "session-1" &&
+      authorizedContext.deletionApproved,
   },
   clientParams: Record<string, string> = {
     url: "bolt://neo4j.test:7687",
@@ -296,12 +337,14 @@ describe("Neo4j Agent Memory tools", () => {
     const { tools } = await configureMemory();
 
     await expect(
-      getTool(tools, "addMemoryMessage").handler({
-        sessionId: "session-1",
-        role: "user",
-        content: "Hello",
-        metadata,
-      }),
+      getTool(tools, "addMemoryMessage").handler(
+        {
+          role: "user",
+          content: "Hello",
+          metadata,
+        },
+        { context: authorizedContext },
+      ),
     ).resolves.toEqual({
       id: "message-1",
       role: "user",
@@ -320,33 +363,34 @@ describe("Neo4j Agent Memory tools", () => {
     const { tools } = await configureMemory();
 
     await expect(
-      getTool(tools, "getMemoryConversation").handler({
-        sessionId: "session-1",
-        limit: 20,
-      }),
+      getTool(tools, "getMemoryConversation").handler(
+        { limit: 20 },
+        { context: authorizedContext },
+      ),
     ).resolves.toEqual([{ id: "message-1" }]);
+
     expect(mockMemoryClient.shortTerm.getConversation).toHaveBeenCalledWith(
       "session-1",
       { limit: 20 },
     );
   });
 
-  test("lists sessions with the requested limit", async () => {
+  test("does not expose unrestricted session listing", async () => {
     const { tools } = await configureMemory();
 
-    await expect(
-      getTool(tools, "listMemorySessions").handler({ limit: 5 }),
-    ).resolves.toEqual([{ id: "session-1" }]);
-    expect(mockMemoryClient.shortTerm.listSessions).toHaveBeenCalledWith({
-      limit: 5,
-    });
+    expect(tools.has("neo4j/test-index/listMemorySessions")).toBe(false);
+
+    expect(mockMemoryClient.shortTerm.listSessions).not.toHaveBeenCalled();
   });
 
   test("clears a session and returns the confirmation", async () => {
     const { tools } = await configureMemory();
 
     await expect(
-      getTool(tools, "clearMemorySession").handler({ sessionId: "session-1" }),
+      getTool(tools, "clearMemorySession").handler(
+        {},
+        { context: authorizedContext },
+      ),
     ).resolves.toBe("Session session-1 cleared.");
     expect(mockMemoryClient.shortTerm.clearSession).toHaveBeenCalledWith(
       "session-1",
@@ -530,10 +574,10 @@ describe("Neo4j Agent Memory tools", () => {
     const { tools } = await configureMemory();
 
     await expect(
-      getTool(tools, "startReasoningTrace").handler({
-        sessionId: "session-1",
-        task: "Find a route",
-      }),
+      getTool(tools, "startReasoningTrace").handler(
+        { task: "Find a route" },
+        { context: authorizedContext },
+      ),
     ).resolves.toEqual({
       message: "Trace started. Use traceId for subsequent steps.",
       traceId: "trace-1",
@@ -554,7 +598,9 @@ describe("Neo4j Agent Memory tools", () => {
     };
 
     await expect(
-      getTool(tools, "addReasoningStep").handler(input),
+      getTool(tools, "addReasoningStep").handler(input, {
+        context: authorizedContext,
+      }),
     ).resolves.toEqual({ message: "Step recorded.", stepId: "step-1" });
     expect(mockMemoryClient.reasoning.addStep).toHaveBeenCalledWith("trace-1", {
       thought: "Check the map",
@@ -568,13 +614,17 @@ describe("Neo4j Agent Memory tools", () => {
     const args = { query: "route" };
 
     await expect(
-      getTool(tools, "recordMemoryToolCall").handler({
-        stepId: "step-1",
-        toolName: "route-search",
-        arguments: args,
-        result: ["route-a"],
-        status: "success",
-      }),
+      getTool(tools, "recordMemoryToolCall").handler(
+        {
+          traceId: "trace-1",
+          stepId: "step-1",
+          toolName: "route-search",
+          arguments: args,
+          result: ["route-a"],
+          status: "success",
+        },
+        { context: authorizedContext },
+      ),
     ).resolves.toEqual({
       message: "Tool call recorded.",
       toolCallId: "tool-call-1",
@@ -590,13 +640,17 @@ describe("Neo4j Agent Memory tools", () => {
   test("records failed tool calls and their error detail", async () => {
     const { tools } = await configureMemory();
 
-    await getTool(tools, "recordMemoryToolCall").handler({
-      stepId: "step-1",
-      toolName: "route-search",
-      arguments: {},
-      status: "error",
-      error: "service unavailable",
-    });
+    await getTool(tools, "recordMemoryToolCall").handler(
+      {
+        traceId: "trace-1",
+        stepId: "step-1",
+        toolName: "route-search",
+        arguments: {},
+        status: "error",
+        error: "service unavailable",
+      },
+      { context: authorizedContext },
+    );
 
     expect(mockMemoryClient.reasoning.recordToolCall).toHaveBeenCalledWith(
       "step-1",
@@ -610,11 +664,14 @@ describe("Neo4j Agent Memory tools", () => {
     const { tools } = await configureMemory();
 
     await expect(
-      getTool(tools, "completeReasoningTrace").handler({
-        traceId: "trace-1",
-        outcome: "Route found",
-        success: true,
-      }),
+      getTool(tools, "completeReasoningTrace").handler(
+        {
+          traceId: "trace-1",
+          outcome: "Route found",
+          success: true,
+        },
+        { context: authorizedContext },
+      ),
     ).resolves.toBe("Trace trace-1 completed.");
     expect(mockMemoryClient.reasoning.completeTrace).toHaveBeenCalledWith(
       "trace-1",
@@ -625,31 +682,131 @@ describe("Neo4j Agent Memory tools", () => {
   test("validates tool inputs through their registered schemas", async () => {
     const { tools } = await configureMemory();
 
+    const schema = getTool(tools, "addMemoryMessage").inputSchema;
+
     expect(
-      getTool(tools, "addMemoryMessage").inputSchema.safeParse({
-        sessionId: "session-1",
+      schema.safeParse({
         role: "user",
         content: "Hello",
       }).success,
     ).toBe(true);
+
     expect(
-      getTool(tools, "addMemoryMessage").inputSchema.safeParse({
-        sessionId: "session-1",
+      schema.safeParse({
         role: "tool",
+        content: "Hello",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      schema.safeParse({
+        sessionId: "session-2",
+        role: "user",
         content: "Hello",
       }).success,
     ).toBe(false);
   });
 
+  ////////////////////
+  test("rejects memory access without authorized context", async () => {
+    const { tools } = await configureMemory();
+
+    await expect(
+      getTool(tools, "getMemoryConversation").handler(
+        {},
+        { context: undefined },
+      ),
+    ).rejects.toThrow();
+
+    expect(mockMemoryClient.shortTerm.getConversation).not.toHaveBeenCalled();
+  });
+
+  test("resolves the session from the current user context", async () => {
+    const { tools } = await configureMemory();
+
+    await getTool(tools, "getMemoryConversation").handler(
+      { limit: 10 },
+      { context: otherUserContext },
+    );
+
+    expect(mockMemoryClient.shortTerm.getConversation).toHaveBeenCalledWith(
+      "session-2",
+      { limit: 10 },
+    );
+  });
+
+  test("rejects session deletion without approval", async () => {
+    const { tools } = await configureMemory();
+
+    await expect(
+      getTool(tools, "clearMemorySession").handler(
+        {},
+        { context: otherUserContext },
+      ),
+    ).rejects.toThrow();
+
+    expect(mockMemoryClient.shortTerm.clearSession).not.toHaveBeenCalled();
+  });
+
+  test("rejects adding a step to another user's trace", async () => {
+    const { tools } = await configureMemory();
+
+    await expect(
+      getTool(tools, "addReasoningStep").handler(
+        {
+          traceId: "trace-1",
+          thought: "Test",
+          action: "search",
+        },
+        { context: otherUserContext },
+      ),
+    ).rejects.toThrow();
+
+    expect(mockMemoryClient.reasoning.addStep).not.toHaveBeenCalled();
+  });
+
+  test("rejects recording a tool call on another user's step", async () => {
+    const { tools } = await configureMemory();
+
+    await expect(
+      getTool(tools, "recordMemoryToolCall").handler(
+        {
+          traceId: "trace-1",
+          stepId: "step-1",
+          toolName: "search",
+          arguments: {},
+        },
+        { context: otherUserContext },
+      ),
+    ).rejects.toThrow();
+
+    expect(mockMemoryClient.reasoning.recordToolCall).not.toHaveBeenCalled();
+  });
+
+  test("rejects completing another user's trace", async () => {
+    const { tools } = await configureMemory();
+
+    await expect(
+      getTool(tools, "completeReasoningTrace").handler(
+        {
+          traceId: "trace-1",
+          outcome: "Completed",
+          success: true,
+        },
+        { context: otherUserContext },
+      ),
+    ).rejects.toThrow();
+
+    expect(mockMemoryClient.reasoning.completeTrace).not.toHaveBeenCalled();
+  });
+
   test.each([
-    [
-      "addMemoryMessage",
-      "addMessage",
-      { sessionId: "session-1", role: "user", content: "Hello" },
-    ],
-    ["getMemoryConversation", "getConversation", { sessionId: "session-1" }],
-    ["listMemorySessions", "listSessions", {}],
-    ["clearMemorySession", "clearSession", { sessionId: "session-1" }],
+    ["addMemoryMessage", "addMessage", { role: "user", content: "Hello" }],
+    ["getMemoryConversation", "getConversation", {}],
+    ["clearMemorySession", "clearSession", {}],
+    // ["getMemoryConversation", "getConversation", { sessionId: "session-1" }],
+    // ["listMemorySessions", "listSessions", {}],
+    // ["clearMemorySession", "clearSession", { sessionId: "session-1" }],
     [
       "addMemoryEntity",
       "addEntity",
@@ -672,11 +829,8 @@ describe("Neo4j Agent Memory tools", () => {
       "mergeDuplicateEntities",
       { sourceId: uuid, targetId: uuid },
     ],
-    [
-      "startReasoningTrace",
-      "startTrace",
-      { sessionId: "session-1", task: "Find a route" },
-    ],
+    ["startReasoningTrace", "startTrace", { task: "Find a route" }],
+
     [
       "addReasoningStep",
       "addStep",
@@ -685,7 +839,12 @@ describe("Neo4j Agent Memory tools", () => {
     [
       "recordMemoryToolCall",
       "recordToolCall",
-      { stepId: "step-1", toolName: "search", arguments: {} },
+      {
+        traceId: "trace-1",
+        stepId: "step-1",
+        toolName: "search",
+        arguments: {},
+      },
     ],
     [
       "completeReasoningTrace",
@@ -696,7 +855,7 @@ describe("Neo4j Agent Memory tools", () => {
     const failedMethod =
       toolName === "addMemoryMessage" ||
       toolName === "getMemoryConversation" ||
-      toolName === "listMemorySessions" ||
+      // toolName === "listMemorySessions" ||
       toolName === "clearMemorySession"
         ? mockMemoryClient.shortTerm[
             methodName as keyof typeof mockMemoryClient.shortTerm
@@ -717,8 +876,8 @@ describe("Neo4j Agent Memory tools", () => {
     failedMethod.mockRejectedValueOnce(sdkError);
     const { tools } = await configureMemory();
 
-    await expect(getTool(tools, toolName).handler(input)).rejects.toBe(
-      sdkError,
-    );
+    await expect(
+      getTool(tools, toolName).handler(input, { context: authorizedContext }),
+    ).rejects.toBe(sdkError);
   });
 });
