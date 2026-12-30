@@ -122,6 +122,15 @@ export interface AgentMemoryConfig {
   endpoint?: string;
   apiKey?: string;
   workspaceId?: string;
+
+  resolveSessionId?: (
+    context: unknown,
+  ) => string | undefined | Promise<string | undefined>;
+
+  authorizeSessionDeletion?: (
+    context: unknown,
+    sessionId: string,
+  ) => boolean | Promise<boolean>;
 }
 
 export interface Neo4jParams<EmbedderCustomOptions extends z.ZodTypeAny> {
